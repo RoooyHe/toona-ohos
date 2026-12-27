@@ -29,7 +29,7 @@ interface ActionMenuThemeColors {
 @Component
 export struct MessageActionMenu {
   @Prop showReplyMenu: boolean = false;
-  @ObjectLink selectedMessage: Message;
+  @Prop selectedMessage: Message;
   onReply: (message: Message) => void = () => {};
   onCopy: (message: Message) => void = () => {};
   onDelete: (message: Message) => void = () => {};
@@ -97,7 +97,7 @@ export struct MessageActionMenu {
 
           Divider().color(this.getThemeColors().divider);
 
-          Text('回复')
+          Text('添加表情')
             .fontSize(14)
             .fontColor(this.getThemeColors().text)
             .width('100%')

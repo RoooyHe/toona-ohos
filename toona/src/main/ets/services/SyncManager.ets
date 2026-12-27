@@ -3,7 +3,7 @@ import { RoomStateParser } from '../utils/RoomStateParser';
 import { SyncRequest, SyncResponse, Event, RoomState } from '../models/MatrixTypes';
 import { IAuthManager } from './AuthManager';
 import { LocalDatabase } from '../database/LocalDatabase';
-import { Room, Message, TagInfo } from '../models/DataModels';
+import { Room, Message, Session, TagInfo } from '../models/DataModels';
 import { EventProcessor } from './EventProcessor';
 import { CryptoService } from './CryptoService';
 import { Context } from '@kit.AbilityKit';
@@ -16,12 +16,12 @@ export interface ISyncManager {
   init(context: Context): Promise<void>;
   start(): Promise<void>;
   stop(): Promise<void>;
-  setSyncSuccessCallback(callback: () => void): void;
+  setSyncSuccessCallback(callback: () => void): () => void;
   setSyncErrorCallback(callback: (error: Error) => void): void;
-  setRoomUpdatedCallback(callback: (room: Room) => void): void;
-  setRoomInvitedCallback(callback: (room: Room) => void): void;
-  setRoomLeftCallback(callback: (roomId: string) => void): void;
-  setNewMessagesCallback(callback: (roomId: string, messages: Message[]) => void): void;
+  setRoomUpdatedCallback(callback: (room: Room) => void): () => void;
+  setRoomInvitedCallback(callback: (room: Room) => void): () => void;
+  setRoomLeftCallback(callback: (roomId: string) => void): () => void;
+  setNewMessagesCallback(callback: (roomId: string, messages: Message[]) => void): () => void;
   clearAllCallbacks(): void;
 }
 
@@ -35,7 +35,6 @@ export class SyncManager implements ISyncManager {
   private isRunning: boolean = false;
   private isInitialSync: boolean = true;
   private syncTimeout: number = DEFAULT_TIMEOUT;
-  private nextBatch: string = '';
   private syncTask: Promise<void> | null = null;
   private syncSuccessCallbacks: Array<() => void> = [];
   private syncErrorCallbacks: Array<(error: Error) => void> = [];
@@ -69,10 +68,13 @@ export class SyncManager implements ISyncManager {
     }
   }
 
-  setSyncSuccessCallback(callback: () => void): void {
+  setSyncSuccessCallback(callback: () => void): () => void {
     if (!this.syncSuccessCallbacks.includes(callback)) {
       this.syncSuccessCallbacks.push(callback);
     }
+    return () => {
+      this.syncSuccessCallbacks = this.syncSuccessCallbacks.filter(item => item !== callback);
+    };
   }
 
   setSyncErrorCallback(callback: (error: Error) => void): void {
@@ -81,28 +83,40 @@ export class SyncManager implements ISyncManager {
     }
   }
 
-  setRoomUpdatedCallback(callback: (room: Room) => void): void {
+  setRoomUpdatedCallback(callback: (room: Room) => void): () => void {
     if (!this.roomUpdatedCallbacks.includes(callback)) {
       this.roomUpdatedCallbacks.push(callback);
     }
+    return () => {
+      this.roomUpdatedCallbacks = this.roomUpdatedCallbacks.filter(item => item !== callback);
+    };
   }
 
-  setRoomInvitedCallback(callback: (room: Room) => void): void {
+  setRoomInvitedCallback(callback: (room: Room) => void): () => void {
     if (!this.roomInvitedCallbacks.includes(callback)) {
       this.roomInvitedCallbacks.push(callback);
     }
+    return () => {
+      this.roomInvitedCallbacks = this.roomInvitedCallbacks.filter(item => item !== callback);
+    };
   }
 
-  setRoomLeftCallback(callback: (roomId: string) => void): void {
+  setRoomLeftCallback(callback: (roomId: string) => void): () => void {
     if (!this.roomLeftCallbacks.includes(callback)) {
       this.roomLeftCallbacks.push(callback);
     }
+    return () => {
+      this.roomLeftCallbacks = this.roomLeftCallbacks.filter(item => item !== callback);
+    };
   }
 
-  setNewMessagesCallback(callback: (roomId: string, messages: Message[]) => void): void {
+  setNewMessagesCallback(callback: (roomId: string, messages: Message[]) => void): () => void {
     if (!this.newMessagesCallbacks.includes(callback)) {
       this.newMessagesCallbacks.push(callback);
     }
+    return () => {
+      this.newMessagesCallbacks = this.newMessagesCallbacks.filter(item => item !== callback);
+    };
   }
 
   clearAllCallbacks(): void {
@@ -153,9 +167,7 @@ export class SyncManager implements ISyncManager {
       timeout: this.isInitialSync ? INITIAL_SYNC_TIMEOUT : this.syncTimeout
     };
 
-    if (this.nextBatch) {
-      request.since = this.nextBatch;
-    } else if (session.nextBatch) {
+    if (session.nextBatch) {
       request.since = session.nextBatch;
     }
 
@@ -163,10 +175,14 @@ export class SyncManager implements ISyncManager {
 
     const response = await this.httpClient.get<SyncResponse>('/sync', request as Record<string, string>);
 
-    this.nextBatch = response.next_batch;
+    if (this.authManager.getSession() !== session || !response.next_batch) {
+      throw new Error('Invalid sync response or session changed');
+    }
+    await this.processSyncResponse(response, session);
+    if (this.authManager.getSession() !== session) {
+      throw new Error('Session changed during sync');
+    }
     await this.authManager.updateNextBatch(response.next_batch);
-
-    await this.processSyncResponse(response);
 
     if (this.isInitialSync) {
       this.isInitialSync = false;
@@ -175,13 +191,13 @@ export class SyncManager implements ISyncManager {
     this.notifySyncSuccess();
   }
 
-  private async processSyncResponse(response: SyncResponse): Promise<void> {
+  private async processSyncResponse(response: SyncResponse, session: Session): Promise<void> {
     if (response.rooms) {
       if (response.rooms.join) {
         const joinEntries = Object.entries(response.rooms.join);
         for (let i = 0; i < joinEntries.length; i++) {
           const entry = joinEntries[i];
-          await this.processJoinedRoom(entry[0], entry[1]);
+          await this.processJoinedRoom(entry[0], entry[1], session);
         }
       }
 
@@ -206,7 +222,9 @@ export class SyncManager implements ISyncManager {
         for (let i = 0; i < leaveEntries.length; i++) {
           const entry = leaveEntries[i];
           const leftRoomId = entry[0];
+          this.checkSession(session);
           await this.localDatabase.deleteRoom(leftRoomId);
+          this.checkSession(session);
           this.notifyRoomLeft(leftRoomId);
         }
       }
@@ -225,8 +243,17 @@ export class SyncManager implements ISyncManager {
     }
   }
 
-  private async processJoinedRoom(roomId: string, roomState: RoomState): Promise<void> {
-    const room = new Room(roomId);
+  private checkSession(session: Session): void {
+    if (this.authManager.getSession() !== session) {
+      throw new Error('Session changed during sync');
+    }
+  }
+
+  private async processJoinedRoom(roomId: string, roomState: RoomState, session: Session): Promise<void> {
+    this.checkSession(session);
+    // Incremental sync omits unchanged state such as room names and tags.
+    const room: Room = this.isInitialSync ? new Room(roomId) :
+      (await this.localDatabase.getRoom(roomId)) || new Room(roomId);
     room.myMembership = 'join';
 
     if (roomState.summary) {
@@ -289,13 +316,16 @@ export class SyncManager implements ISyncManager {
       for (let i = 0; i < roomState.timeline.events.length; i++) {
         const event = roomState.timeline.events[i];
         if (this.isMessageEvent(event)) {
-          const message = Message.fromEvent(event, currentUserId);
+          const message: Message = Message.fromEvent(event, currentUserId);
+          message.roomId = roomId;
           messages.push(message);
         }
       }
 
       if (messages.length > 0) {
+        this.checkSession(session);
         await this.localDatabase.saveMessages(messages);
+        this.checkSession(session);
         this.notifyNewMessages(roomId, messages);
       }
     }
@@ -381,7 +411,6 @@ export class SyncManager implements ISyncManager {
   reset(): void {
     this.isRunning = false;
     this.isInitialSync = true;
-    this.nextBatch = '';
     this.syncTask = null;
   }
 }

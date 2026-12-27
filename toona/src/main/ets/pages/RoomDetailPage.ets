@@ -3,6 +3,7 @@ import { QuickDialogManager, QuickDialogParams, QuickDialogController } from 'qu
 import { Message } from '../models/DataModels';
 import { getThemeColors } from '../utils/ThemeManager';
 import { MessageBubble } from './components/MessageBubble';
+import { ImageViewer } from './components/ImageViewer';
 import { MessageInputBar } from './components/MessageInputBar';
 import { MemberListPanel } from './components/MemberListPanel';
 import { MessageActionMenu } from './components/MessageActionMenu';
@@ -13,6 +14,7 @@ import { StickerPicker } from './components/StickerPicker';
 import { MessageSourceDialog } from './components/MessageSourceDialog';
 import { MessageReportDialog } from './components/MessageReportDialog';
 import { getTimeGroupLabel, shouldShowTimeGroup } from '../utils/MessageFormatter';
+import { ListDataSource } from '../utils/ListDataSource';
 import { RoomDetailViewModel, RoomDetailState, RoomDetailDeps } from '../viewmodels/RoomDetailViewModel';
 import { MemberPresence } from '../services/RoomMetadataLoader';
 import { MediaActionHandler } from '../services/MediaActionHandler';
@@ -76,7 +78,12 @@ function RecordingDialogBuilder(dialogParams: QuickDialogParams) {
 struct RoomDetailPage {
   @State roomId: string = '';
   @State roomName: string = '';
-  @State messages: Message[] = [];
+  private messageSource: ListDataSource<Message> = new ListDataSource<Message>();
+  private messages: Message[] = [];
+  @State messageCount: number = 0;
+  @State historyFailed: boolean = false;
+  @State previewVisible: boolean = false;
+  @State viewerMessage: Message | null = null;
   @State inputText: string = '';
   @State isLoading: boolean = true;
   @State showMenu: boolean = false;
@@ -84,11 +91,9 @@ struct RoomDetailPage {
   @State memberPresences: MemberPresence[] = [];
   @State showMembersPanel: boolean = false;
   @State replyQuote: ReplyQuoteData | null = null;
-  @State showReplyMenu: boolean = false;
   @State selectedMessage: Message | null = null;
   @State roomTopic: string = '';
   @State showMessageAction: boolean = false;
-  @State messageActionType: string = '';
   @State editingMessage: Message | null = null;
   @State editText: string = '';
   @State isRecording: boolean = false;
@@ -148,6 +153,10 @@ struct RoomDetailPage {
 
     this.viewModel.setOnStateChanged((state: RoomDetailState) => {
       self.messages = state.messages;
+      self.messageSource.replace(state.messages);
+      self.messageCount = state.messages.length;
+      self.historyFailed = state.historyFailed;
+      self.previewVisible = state.previewVisible;
       self.isLoading = state.isLoading;
       self.typingUsers = state.typingUsers;
       self.memberPresences = state.memberPresences;
@@ -234,7 +243,7 @@ struct RoomDetailPage {
   startReply(message: Message) {
     if (!this.viewModel) return;
     this.viewModel.startReply(message);
-    this.showReplyMenu = false;
+    this.showMessageAction = false;
   }
 
   cancelReply() {
@@ -251,7 +260,7 @@ struct RoomDetailPage {
   shareMessage(message: Message) {
     if (!this.viewModel) return;
     this.viewModel.shareMessage(message);
-    this.showReplyMenu = false;
+    this.showMessageAction = false;
   }
 
   checkMessageSecurity(message: Message) {
@@ -262,7 +271,7 @@ struct RoomDetailPage {
     } else {
       ToastUtils.show('消息安全检测通过', 2000);
     }
-    this.showReplyMenu = false;
+    this.showMessageAction = false;
   }
 
   async deleteMessage(message: Message) {
@@ -274,7 +283,7 @@ struct RoomDetailPage {
   startEdit(message: Message) {
     if (!this.viewModel) return;
     this.viewModel.startEdit(message);
-    this.showReplyMenu = false;
+    this.showMessageAction = false;
   }
 
   async saveEdit() {
@@ -298,7 +307,7 @@ struct RoomDetailPage {
   onMessageLongPress(message: Message) {
     if (!this.viewModel) return;
     this.viewModel.onMessageLongPress(message);
-    this.showReplyMenu = true;
+    this.showMessageAction = true;
   }
 
   navigateToRoomSettings() {
@@ -495,12 +504,12 @@ struct RoomDetailPage {
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
-    } else if (this.messages.length === 0) {
+    } else if (this.messageCount === 0) {
       Column() {
-        Text('暂无消息')
+        Text(this.historyFailed ? '消息加载失败' : '暂无消息')
           .fontSize(16)
           .fontColor(getThemeColors().textSecondary)
-        Text('发送第一条消息')
+        Text(this.historyFailed ? '请检查网络连接' : '发送第一条消息')
           .fontSize(14)
           .fontColor(getThemeColors().textSecondary)
           .margin({ top: 5 })
@@ -512,20 +521,19 @@ struct RoomDetailPage {
     } else {
       Column() {
         if (this.hasMoreMessages) {
-          ListItem() {
-            Button(this.isLoadingMore ? 'Loading...' : 'Load Earlier Messages')
+          Button(this.isLoadingMore ? '加载中…' : '加载更早的消息')
+            .enabled(!this.isLoadingMore)
               .fontSize(14)
               .fontColor(getThemeColors().primary)
               .backgroundColor(Color.Transparent)
               .onClick(() => {
                 this.loadMoreMessages();
               })
-          }
           .width('100%')
           .padding({ top: 10, bottom: 10 })
         }
         List({ scroller: this.scroller }) {
-          ForEach(this.messages, (message: Message, index: number) => {
+          LazyForEach(this.messageSource, (message: Message, index: number) => {
             ListItem() {
               Column() {
                 if (shouldShowTimeGroup(this.messages, index)) {
@@ -551,6 +559,9 @@ struct RoomDetailPage {
                 } else {
                   MessageBubble({
                     message: message,
+                    onOpenImage: (item: Message) => {
+                      this.viewerMessage = item;
+                    },
                     isOutgoing: message.sender === (this.viewModel?.getUserId() || ''),
                     mediaManager: ServiceLocator.getMediaManager(),
                     verificationService: ServiceLocator.getVerificationService(),
@@ -559,17 +570,22 @@ struct RoomDetailPage {
                     }
                   })
                   .onClick(() => {
+                    if (message.isImageMessage()) {
+                      return;
+                    }
                     this.selectedMessage = message;
                     this.showMessageAction = true;
-                    this.messageActionType = 'action';
                   })
                   Row().height(0)
                 }
               }
               .width('100%')
             }
-          }, (item: Message) => item.eventId)
+          }, (item: Message, index: number) =>
+            item.eventId + ':' + item.status + ':' + this.previewVisible.toString() + ':' +
+              shouldShowTimeGroup(this.messages, index).toString())
         }
+        .maintainVisibleContentPosition(true)
         .width('100%')
         .layoutWeight(1)
         .padding({
@@ -623,6 +639,17 @@ struct RoomDetailPage {
           this.buildTypingIndicator();
           this.buildReplyQuote();
           this.buildEditMessage();
+          if (this.historyFailed) {
+            Button(this.previewVisible ? '当前显示本地记录，点击重试' : '重新加载消息')
+              .fontSize(13)
+              .onClick(() => {
+                this.viewModel?.loadMessages();
+              })
+          } else if (this.previewVisible) {
+            Text('正在更新消息…')
+              .fontSize(12)
+              .fontColor(getThemeColors().textSecondary)
+          }
           this.buildMessageList();
           this.buildInputBar();
         }
@@ -640,46 +667,53 @@ struct RoomDetailPage {
           });
         }
 
-        MessageActionMenu({
-          showReplyMenu: this.showReplyMenu,
-          selectedMessage: this.selectedMessage!,
-          onReply: (message: Message) => {
-            this.startReply(message);
-          },
-          onCopy: (message: Message) => {
-            this.copyMessage(message);
-          },
-          onDelete: (message: Message) => {
-            this.deleteMessage(message);
-          },
-          onEdit: (message: Message) => {
-            this.startEdit(message);
-          },
-          onSecurityCheck: (message: Message) => {
-            this.checkMessageSecurity(message);
-          },
-          onShare: (message: Message) => {
-            this.shareMessage(message);
-          },
-          onReact: (message: Message) => {
-            this.showReactionPicker = true;
-            this.selectedMessage = message;
-          },
-          onForward: (message: Message) => {
-            this.forwardMessage(message);
-          },
-          onPin: (message: Message) => {
-            this.pinMessage(message);
-          },
-          onReport: (message: Message) => {
-            this.showReportDialog = true;
-            this.selectedMessage = message;
-          },
-          onClose: () => {
-            this.showMessageAction = false;
-            this.selectedMessage = null;
-          }
-        });
+        if (this.selectedMessage && this.showMessageAction) {
+          MessageActionMenu({
+            showReplyMenu: true,
+            selectedMessage: this.selectedMessage,
+            onReply: (message: Message) => {
+              this.startReply(message);
+            },
+            onCopy: (message: Message) => {
+              this.copyMessage(message);
+            },
+            onDelete: (message: Message) => {
+              this.deleteMessage(message);
+            },
+            onEdit: (message: Message) => {
+              this.startEdit(message);
+            },
+            onSecurityCheck: (message: Message) => {
+              this.checkMessageSecurity(message);
+            },
+            onShare: (message: Message) => {
+              this.shareMessage(message);
+            },
+            onReact: (message: Message) => {
+              this.showMessageAction = false;
+              this.showReactionPicker = true;
+              this.selectedMessage = message;
+            },
+            onForward: (message: Message) => {
+              this.forwardMessage(message);
+            },
+            onPin: (message: Message) => {
+              this.pinMessage(message);
+            },
+            onViewSource: (message: Message) => {
+              this.viewMessageSource(message);
+            },
+            onReport: (message: Message) => {
+              this.showMessageAction = false;
+              this.showReportDialog = true;
+              this.selectedMessage = message;
+            },
+            onClose: () => {
+              this.showMessageAction = false;
+              this.selectedMessage = null;
+            }
+          });
+        }
 
         ReactionPicker({
           isVisible: this.showReactionPicker,
@@ -722,11 +756,30 @@ struct RoomDetailPage {
             this.selectedMessage = null;
           }
         });
+        if (this.viewerMessage) {
+          ImageViewer({
+            isVisible: true,
+            imageUrl: this.viewerMessage.content['url'] as string,
+            sender: this.viewerMessage.sender,
+            timestamp: this.viewerMessage.timestamp,
+            mediaManager: ServiceLocator.getMediaManager(),
+            onClose: () => {
+              this.viewerMessage = null;
+            }
+          })
+        }
       }
       .width('100%')
       .height('100%')
       .backgroundColor(getThemeColors().bg)
     }
     .hideTitleBar(true)
+    .onBackPressed(() => {
+      if (this.viewerMessage) {
+        this.viewerMessage = null;
+        return true;
+      }
+      return false;
+    })
   }
 }

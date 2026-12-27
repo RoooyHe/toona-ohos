@@ -2,7 +2,8 @@ import { Room } from '@mlethe/room';
 
 import { Context } from '@kit.AbilityKit';
 import { AppLogger } from '../utils/AppLogger';
-import { Room as RoomModel, Message, User, TagInfo } from '../models/DataModels';
+import { Room as RoomModel, Message, User, TagInfo, Session } from '../models/DataModels';
+import { messageScope } from '../utils/MessageScope';
 import { MessageStatus } from '../models/types/MessageTypes';
 import { ParsedRoomState, RoomMemberInfo } from '../models/types/RoomTypes';
 
@@ -47,7 +48,18 @@ export class LocalDatabase implements ILocalDatabase {
   private userDao: UserDao | null = null;
   private roomMemberDao: RoomMemberDao | null = null;
 
-  constructor() {
+  private currentSession: () => Session | null;
+
+  constructor(currentSession: () => Session | null) {
+    this.currentSession = currentSession;
+  }
+
+  private messagePrefix(): string {
+    const session: Session | null = this.currentSession();
+    if (!session) {
+      throw new Error('No active account for message storage');
+    }
+    return messageScope(session.homeServer, session.userId, session.deviceId);
   }
 
   private static logger = AppLogger.getLogger(LocalDatabase);
@@ -88,7 +100,7 @@ export class LocalDatabase implements ILocalDatabase {
     }
 
     try {
-      const entity = this.messageToEntity(message);
+      const entity: MessageEntity = this.messageToEntity(message, this.messagePrefix());
       await this.messageDao.insert(entity);
     } catch (error) {
       LocalDatabase.logger.error('Failed to save message:', error);
@@ -103,9 +115,22 @@ export class LocalDatabase implements ILocalDatabase {
     }
 
     try {
-      for (const message of messages) {
-        const entity = this.messageToEntity(message);
-        await this.messageDao.insert(entity);
+      if (messages.length > 0) {
+        const prefix: string = this.messagePrefix();
+        const entities: MessageEntity[] = [];
+        for (const message of messages) {
+          if (message.eventId && message.type !== 'm.room.redaction') {
+            entities.push(this.messageToEntity(message, prefix));
+          }
+        }
+        if (entities.length > 0) {
+          await this.messageDao.insertAll(entities);
+        }
+        for (const message of messages) {
+          if (message.redacts) {
+            await this.messageDao.deleteEvent(prefix + message.roomId, prefix + message.redacts);
+          }
+        }
       }
     } catch (error) {
       LocalDatabase.logger.error('Failed to save messages batch:', error);
@@ -120,11 +145,16 @@ export class LocalDatabase implements ILocalDatabase {
     }
 
     try {
-      const entities = await this.messageDao.getByRoomId(roomId, limit);
+      const session: Session | null = this.currentSession();
+      const prefix: string = this.messagePrefix();
+      const entities: MessageEntity[] = await this.messageDao.getByRoomId(prefix + roomId, limit);
+      if (this.currentSession() !== session) {
+        return [];
+      }
       const messages: Message[] = [];
 
       for (let i = entities.length - 1; i >= 0; i--) {
-        const message = this.entityToMessage(entities[i]);
+        const message: Message = this.entityToMessage(entities[i], prefix);
         messages.push(message);
       }
 
@@ -135,13 +165,23 @@ export class LocalDatabase implements ILocalDatabase {
     }
   }
 
+  // Capture the originating account before waiting for the server to accept the redaction.
+  prepareMessageRemoval(roomId: string, eventId: string): () => Promise<void> {
+    const prefix: string = this.messagePrefix();
+    return async (): Promise<void> => {
+      if (this.messageDao) {
+        await this.messageDao.deleteEvent(prefix + roomId, prefix + eventId);
+      }
+    };
+  }
+
   async clearRoomMessages(roomId: string): Promise<void> {
     if (!this.messageDao) {
       throw new Error('Database not initialized');
     }
 
     try {
-      await this.messageDao.deleteByRoomId(roomId);
+      await this.messageDao.deleteByRoomId(this.messagePrefix() + roomId);
     } catch (error) {
       LocalDatabase.logger.error('Failed to clear room messages:', error);
     }
@@ -321,11 +361,12 @@ export class LocalDatabase implements ILocalDatabase {
     }
 
     try {
-      await this.messageDao.deleteByRoomId(roomId);
+      await this.messageDao.deleteByRoomId(this.messagePrefix() + roomId);
       await this.roomDao.deleteById(roomId);
       await this.roomMemberDao.deleteByRoomId(roomId);
     } catch (error) {
       LocalDatabase.logger.error('Failed to delete room:', error);
+      throw new Error('Failed to delete room: ' + (error instanceof Error ? error.message : String(error)));
     }
   }
 
@@ -431,12 +472,14 @@ export class LocalDatabase implements ILocalDatabase {
     this.userDao = null;
     this.roomMemberDao = null;
     this.isInitialized = false;
+  }
+
   // ── Entity ↔ Model mappers ──
 
-  private messageToEntity(msg: Message): MessageEntity {
+  private messageToEntity(msg: Message, prefix: string): MessageEntity {
     const entity = new MessageEntity();
-    entity.event_id = msg.eventId;
-    entity.room_id = msg.roomId;
+    entity.event_id = prefix + msg.eventId;
+    entity.room_id = prefix + msg.roomId;
     entity.sender = msg.sender;
     entity.type = msg.type;
     entity.content = msg.content;
@@ -448,10 +491,10 @@ export class LocalDatabase implements ILocalDatabase {
     return entity;
   }
 
-  private entityToMessage(entity: MessageEntity): Message {
+  private entityToMessage(entity: MessageEntity, prefix: string): Message {
     const message = new Message({
-      event_id: entity.event_id,
-      room_id: entity.room_id,
+      event_id: entity.event_id.substring(prefix.length),
+      room_id: entity.room_id.substring(prefix.length),
       sender: entity.sender,
       type: entity.type,
       content: entity.content || {} as Record<string, string | object>,
@@ -501,6 +544,7 @@ export class LocalDatabase implements ILocalDatabase {
     room.isDirect = entity.is_direct === true;
     room.unreadCount = entity.unread_count || 0;
     room.highlightCount = entity.highlight_count || 0;
+    room.lastEventTime = entity.last_event_time;
     room.canonicalAlias = entity.canonical_alias || undefined;
     room.joinRule = entity.join_rule || undefined;
     room.historyVisibility = entity.history_visibility || undefined;

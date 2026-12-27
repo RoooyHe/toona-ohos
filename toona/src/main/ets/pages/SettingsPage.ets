@@ -85,6 +85,7 @@ export struct SettingsPage {
     });
     this.vm.setLogoutCallback(() => {
       this.pathStack.clear();
+      this.pathStack.pushPathByName('LoginPage', undefined);
     });
     this.vm.setOnDeviceSecurity(async () => {
       const status = await this.deviceSecurityManager.checkDeviceSecurityStatus();
@@ -525,12 +526,12 @@ export struct SettingsPage {
 
           Column() {
             Row() {
-              Text('Notification Settings')
+              Text('通知设置')
                 .fontSize(16)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(getThemeColors().text);
               Blank();
-              Button('Configure')
+              Button('配置推送')
                 .fontSize(12)
                 .backgroundColor(getThemeColors().primary)
                 .fontColor(getThemeColors().onPrimary)

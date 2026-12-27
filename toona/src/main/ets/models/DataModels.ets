@@ -212,12 +212,17 @@ export class Message {
   status: MessageStatus;
   replyEventId?: string;
   editedEventId?: string;
+  redacts?: string;
 
   constructor(event: Event, isOutgoing: boolean = false) {
     this.eventId = event.event_id || '';
     this.roomId = event.room_id || '';
     this.sender = event.sender || '';
     this.type = event.type;
+    if (event.type === 'm.room.redaction') {
+      const target: string | object | undefined = event.content?.['redacts'];
+      this.redacts = typeof target === 'string' ? target : event.redacts;
+    }
     this.content = event.content as Record<string, string | object>;
     this.timestamp = event.origin_server_ts || Date.now();
     this.isOutgoing = isOutgoing;

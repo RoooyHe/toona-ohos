@@ -9,22 +9,29 @@ import {
   SetNotificationMarkerRequest
 } from '../models/MatrixTypes';
 import { BaseHttpClient } from '../network/clients/BaseHttpClient';
+import { DevicePush } from './DevicePush';
+import { PusherHttpClient } from '../network/clients/PusherHttpClient';
+import { Session } from '../models/DataModels';
 
 export interface IPushManager {
+  device: DevicePush;
+  deletePushRule(scope: PushRuleScope, kind: PushRuleKind, ruleId: string): Promise<void>;
   getPushRules(): Promise<PushRules>;
 }
 
 export class PushManager implements IPushManager {
+  device: DevicePush;
   private baseClient: BaseHttpClient;
-  private logger = AppLogger.getLogger(PushManager);
+  private logger = AppLogger.getLogger('PushManager');
 
-  constructor(baseClient: BaseHttpClient) {
+  constructor(baseClient: BaseHttpClient, session: () => Session | null) {
+    this.device = new DevicePush(new PusherHttpClient(baseClient), session);
     this.baseClient = baseClient;
   }
 
   async getPushRules(): Promise<PushRules> {
     try {
-      return await this.baseClient.get<PushRules>('/pushrules');
+      return await this.baseClient.get<PushRules>('/pushrules/');
     } catch (error) {
       this.logger.error('Failed to get push rules:', error);
       const errMsg: string = error instanceof Error ? error.message : String(error);

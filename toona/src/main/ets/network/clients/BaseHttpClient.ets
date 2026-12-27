@@ -1,8 +1,18 @@
 import http from '@ohos.net.http';
+import taskpool from '@ohos.taskpool';
 import { AppLogger } from '../../utils/AppLogger';
 import { ConnectionConfig } from '../ConnectionConfig';
+import { HttpPusher } from '../../models/types/PusherTypes';
 
 export type HttpVersion = 'v3' | 'r0' | 'v1' | '';
+
+// Avoid worker dispatch and serialization costs for small incremental syncs.
+const syncWorkerThreshold: number = 256 * 1024;
+
+@Concurrent
+function parseSyncPayload(payload: string): Object {
+  return JSON.parse(payload) as Object;
+}
 
 enum ErrorParseMode {
   FULL,
@@ -76,14 +86,15 @@ export class BaseHttpClient {
   public async request<T>(
     method: string,
     endpoint: string,
-    body?: Record<string, string | object>,
+    body?: Record<string, string | object> | HttpPusher,
     queryParams?: Record<string, string | number>,
     version: HttpVersion = 'v3'
   ): Promise<T> {
     const url = this.buildUrl(endpoint, queryParams, version);
     const headers = this.buildHeaders();
     const requestBody = body ? JSON.stringify(body) : undefined;
-    return this.executeRequest<T>(url, method, headers, requestBody, http.HttpDataType.STRING, ErrorParseMode.FULL);
+    return this.executeRequest<T>(url, method, headers, requestBody, http.HttpDataType.STRING,
+      ErrorParseMode.FULL, endpoint === '/sync');
   }
 
   public async get<T>(endpoint: string, queryParams?: Record<string, string | number>,
@@ -91,7 +102,7 @@ export class BaseHttpClient {
     return this.request<T>('GET', endpoint, undefined, queryParams, version);
   }
 
-  public async post<T>(endpoint: string, body?: Record<string, string | object>): Promise<T> {
+  public async post<T>(endpoint: string, body?: Record<string, string | object> | HttpPusher): Promise<T> {
     return this.request<T>('POST', endpoint, body);
   }
 
@@ -147,13 +158,11 @@ export class BaseHttpClient {
     headers: Record<string, string>,
     body: string | undefined,
     expectDataType: http.HttpDataType,
-    errorParseMode: ErrorParseMode
+    errorParseMode: ErrorParseMode,
+    isSync: boolean = false
   ): Promise<T> {
     const methodLabel: string = method;
-    this.logger.info(`[HTTP] ${methodLabel} ${url}`);
-    if (body) {
-      this.logger.info(`[HTTP] Request body: ${body}`);
-    }
+    this.logger.info(`[HTTP] ${methodLabel} ${url.split('?')[0]}`);
 
     const httpRequest = http.createHttp();
 
@@ -177,12 +186,17 @@ export class BaseHttpClient {
       });
 
       this.logger.info(`[HTTP] Response code: ${result.responseCode}`);
-      if (typeof result.result === 'string' && result.result.length > 0) {
-        this.logger.info(`[HTTP] Response body: ${result.result}`);
-      }
-
       if (result.responseCode >= 200 && result.responseCode < 300) {
         if (typeof result.result === 'string' && result.result.length > 0) {
+          if (isSync && result.result.length >= syncWorkerThreshold) {
+            try {
+              const parsed: Object = await taskpool.execute(parseSyncPayload, result.result);
+              return parsed as T;
+            } catch (error) {
+              const reason: string = error instanceof Error ? error.message : String(error);
+              throw new Error('Failed to parse sync response: ' + reason);
+            }
+          }
           return JSON.parse(result.result) as T;
         }
         return Object() as T;

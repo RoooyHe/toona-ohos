@@ -6,6 +6,8 @@ import { SpacePage } from './SpacePage';
 import { AppLogger } from '../utils/AppLogger';
 import { MainViewModel, MainState, MainDeps } from '../viewmodels/MainViewModel';
 import { ServiceLocator } from '../services/ServiceLocator';
+import { pushEvents } from '../services/PushEvents';
+import { matchesTarget, PushConfig, PushTarget } from '../models/types/PusherTypes';
 
 const logger = AppLogger.getLogger('MainPage');
 
@@ -67,14 +69,40 @@ struct MainPage {
     });
 
     this.vm.setLogoutCallback(() => {
-      self.pathStack?.clear();
+      self.pathStack.clear();
+      self.pathStack.pushPathByName('LoginPage', undefined);
     });
 
     this.vm.initialize();
   }
 
   aboutToDisappear() {
+    this.pushGeneration++;
+    pushEvents.detach();
     this.vm.destroy();
+  }
+
+  private pushGeneration: number = 0;
+
+  private async openNotification(target: PushTarget): Promise<void> {
+    const generation: number = ++this.pushGeneration;
+    const auth = ServiceLocator.getAuthManager();
+    const session = auth.getSession();
+    try {
+      const config: PushConfig = await ServiceLocator.getPushManager().device.settings();
+      if (!session || !matchesTarget(target, config)) {
+        return;
+      }
+      const joined: string[] = await this.vm.getRoomManager().getJoinedRooms();
+      if (!joined.includes(target.roomId) || auth.getSession() !== session || generation !== this.pushGeneration) {
+        return;
+      }
+      const param: Record<string, string> = { 'roomId': target.roomId, 'roomName': '聊天室' };
+      this.vm.getRoomManager().prefetchTimeline(target.roomId);
+      this.pathStack.pushPathByName('RoomDetailPage', param);
+    } catch (error) {
+      ToastUtils.show('无法打开通知，请检查网络连接');
+    }
   }
 
   async handleLogout() {
@@ -384,7 +412,6 @@ struct MainPage {
           filterType: this.currentFilter,
           syncManager: this.vm.getSyncManager(),
           roomManager: this.vm.getRoomManager(),
-          roomTagManager: this.vm.getRoomTagManager(),
           onNavigateToRoom: (room: Room) => {
             if (room.isSpace === true) {
               const param: Record<string, Object> = {
@@ -397,6 +424,7 @@ struct MainPage {
                 "roomId": room.id,
                 "roomName": room.getDisplayName()
               };
+              this.vm.getRoomManager().prefetchTimeline(room.id);
               this.pathStack.pushPathByName('RoomDetailPage', param);
             }
           }
@@ -416,6 +444,14 @@ struct MainPage {
     }
     .onReady((ctx: NavDestinationContext) => {
       this.pathStack = ctx.pathStack;
+      const device = ServiceLocator.getPushManager().device;
+      pushEvents.onToken = (token: string) => {
+        device.update(undefined, token).catch(() => logger.warn('Push token refresh failed'));
+      };
+      pushEvents.attach((target: PushTarget) => {
+        this.openNotification(target);
+      });
+      device.update().catch(() => logger.warn('Push registration refresh failed'));
     })
     .hideTitleBar(true);
   }

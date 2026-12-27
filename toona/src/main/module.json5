@@ -27,6 +27,7 @@
     "abilities": [
       {
         "name": "ToonaAbility",
+        "launchType": "singleton",
         "srcEntry": "./ets/toonaability/ToonaAbility.ets",
         "description": "$string:ToonaAbility_desc",
         "icon": "$media:layered_image",
