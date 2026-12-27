@@ -2,7 +2,19 @@ import { Message } from '../models/DataModels';
 
 export function formatTime(timestamp: number): string {
   const date: Date = new Date(timestamp);
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  return date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0');
+}
+
+export function startsMessageGroup(messages: Message[], index: number): boolean {
+  if (index <= 0 || index >= messages.length) {
+    return true;
+  }
+  const current: Message = messages[index];
+  const previous: Message = messages[index - 1];
+  const gap: number = current.timestamp - previous.timestamp;
+  return !current.sender || current.sender !== previous.sender || gap < 0 || gap >= 300000 ||
+    previous.type === 'm.room.member' || previous.type === 'm.room.create' ||
+    shouldShowTimeGroup(messages, index);
 }
 
 export function getTimeGroupLabel(timestamp: number): string {

@@ -1,117 +1,76 @@
-import { Message } from '../../models/DataModels';
-import { getThemeColors } from '../../utils/ThemeManager';
-// 引入鸿蒙原生相册选择器和文件系统模块
-
-interface InputBarThemeColors {
-  bg: string;
-  bgSoft: string;
-  text: string;
-  textSecondary: string;
-  textMute: string;
-  textMute2: string;
-  textFaint: string;
-  inputBg: string;
-  primary: string;
-  primaryDeep: string;
-  primarySoft: string;
-  onPrimary: string;
-  error: string;
-  success: string;
-  warning: string;
-  divider: string;
-  dividerStrong: string;
-  dividerCool: string;
-  surface: string;
-  surfaceNight: string;
-  surfaceNightSoft: string;
-  tabBg: string;
-}
+import { chatPalette, ChatPalette, feedbackDuration } from '../../utils/ChatTheme';
 
 @Component
 export struct MessageInputBar {
   @Prop inputText: string = '';
-  @Prop editingMessage: Message | null = null;
-
-  // 顺手补全默认空函数的参数，防止严格模式下再次报类型警告
-  onVoiceClick: (event: TouchEvent) => void = (event: TouchEvent) => {};
-  onInputChange: (text: string) => void = (text: string) => {};
+  @Prop isRecording: boolean = false;
+  onVoiceClick: (event: TouchEvent) => void = () => {};
+  onInputChange: (text: string) => void = () => {};
   onSendMessage: () => void = () => {};
   onPickImage: () => void = () => {};
+  @StorageProp('colorModeType') mode: string = 'light';
+  @StorageProp('systemColorMode') systemMode: number = -1;
 
-  getThemeColors(): InputBarThemeColors {
-    const base = getThemeColors();
-    return {
-      bg: base.bg,
-      bgSoft: base.bgSoft,
-      text: base.text,
-      textSecondary: base.textSecondary,
-      textMute: base.textMute,
-      textMute2: base.textMute2,
-      textFaint: base.textFaint,
-      inputBg: base.inputBg,
-      primary: base.primary,
-      primaryDeep: base.primaryDeep,
-      primarySoft: base.primarySoft,
-      onPrimary: base.onPrimary,
-      error: base.error,
-      success: base.success,
-      warning: base.warning,
-      divider: base.divider,
-      dividerStrong: base.dividerStrong,
-      dividerCool: base.dividerCool,
-      surface: base.surface,
-      surfaceNight: base.surfaceNight,
-      surfaceNightSoft: base.surfaceNightSoft,
-      tabBg: base.tabBg
-    };
+  get colors(): ChatPalette {
+    return chatPalette(this.mode, this.systemMode);
   }
 
   build() {
-    Row() {
-      Image($r('app.media.phone'))
-        .width(24)
-        .height(24)
-        .objectFit(ImageFit.Contain)
-        .fillColor(getThemeColors().textSecondary)
-        // ✅ 修复：接收系统传来的 event 参数，并转交给 onVoiceClick
-        .onTouch((event: TouchEvent) => {
-          this.onVoiceClick(event);
-        });
-
-      if (!this.editingMessage) {
-        TextInput({ placeholder: '输入消息...', text: this.inputText })
-          .fontSize(16)
-          .backgroundColor(this.getThemeColors().inputBg)
-          .borderRadius(20)
-          .height(40)
-          .layoutWeight(1)
-          .onChange((value: string) => {
-            this.onInputChange(value);
-          })
-          .onSubmit(() => {
-            this.onSendMessage();
-          });
+    Row({ space: 4 }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.mic'))
+          .fontSize(22)
+          .fontColor([this.isRecording ? this.colors.onAccent : this.colors.ink])
       }
+      .width(44).height(44)
+      .backgroundColor(this.isRecording ? this.colors.accent : Color.Transparent)
+      .animation({ duration: feedbackDuration, curve: Curve.EaseOut })
+      .accessibilityText('按住录音，松开发送')
+      .onTouch((event: TouchEvent) => this.onVoiceClick(event))
 
-      Row() {
-        Image($r('app.media.pic'))
-          .width(24)
-          .height(24)
-          .objectFit(ImageFit.Contain)
-          .fillColor(getThemeColors().textSecondary)
-          .margin({ left: 5 })
-          .onClick(() => {
-            this.onPickImage();
-          });
+      if (this.isRecording) {
+        Text('正在录音，松开发送')
+          .fontSize(15).fontColor(this.colors.accent)
+          .layoutWeight(1).textAlign(TextAlign.Center)
+      } else {
+        TextInput({ placeholder: '输入消息', text: this.inputText })
+          .fontSize(16)
+          .fontColor(this.colors.ink)
+          .caretColor(this.colors.accent)
+          .placeholderColor(this.colors.muted)
+          .backgroundColor(this.colors.field)
+          .borderRadius(22)
+          .padding({ left: 16, right: 12 })
+          .height(44)
+          .layoutWeight(1)
+          .enterKeyType(EnterKeyType.Send)
+          .onChange((value: string) => this.onInputChange(value))
+          .onSubmit(() => {
+            if (this.inputText.trim()) {
+              this.onSendMessage();
+            }
+          })
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.picture')).fontSize(22).fontColor([this.colors.ink])
+        }
+        .width(44).height(44).backgroundColor(Color.Transparent)
+        .accessibilityText('选择图片')
+        .onClick(() => this.onPickImage())
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.arrow_up')).fontSize(22).fontWeight(FontWeight.Bold)
+            .fontColor([this.inputText.trim() ? this.colors.onAccent : this.colors.muted])
+        }
+        .width(44).height(44)
+        .backgroundColor(this.inputText.trim() ? this.colors.accent : this.colors.field)
+        .animation({ duration: feedbackDuration, curve: Curve.EaseOut })
+        .accessibilityText('发送消息')
+        .enabled(this.inputText.trim().length > 0)
+        .onClick(() => this.onSendMessage())
       }
     }
     .width('100%')
-    .padding({
-      left: 15,
-      right: 15,
-      top: 10,
-      bottom: 10
-    })
-    .backgroundColor(this.getThemeColors().bg);
+    .padding({ left: 6, right: 10, top: 10, bottom: 10 })
+    .backgroundColor(this.colors.surface)
+    .border({ width: { top: 0.5 }, color: this.colors.line })
   }
 }

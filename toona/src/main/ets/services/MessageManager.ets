@@ -41,7 +41,11 @@ export class MessageManager implements IMessageManager {
       const body: Record<string, string | object> = {
         "reason": reason !== undefined ? reason : ''
       };
+      const removeFromCache: () => Promise<void> = this.localDatabase.prepareMessageRemoval(roomId, eventId);
       await this.baseClient.put<object>(`/rooms/${encodedRoomId}/redact/${encodedEventId}/${txnId}`, body);
+      await removeFromCache().catch(() => {
+        this.logger.warn('Could not remove redacted message from local storage');
+      });
     } catch (error) {
       const errMsg: string = error instanceof Error ? error.message : String(error);
       this.logger.error('Failed to delete message: ' + errMsg);

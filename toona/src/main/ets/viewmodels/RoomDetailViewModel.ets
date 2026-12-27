@@ -4,12 +4,13 @@ import { IMessageManager } from '../services/MessageManager';
 import { IShareManager } from '../services/ShareManager';
 import { IMediaActionHandler, MediaSendType } from '../services/MediaActionHandler';
 import { IRoomMetadataLoader, MemberPresence, RoomTopicResult } from '../services/RoomMetadataLoader';
-import { IRoomManager } from '../services/RoomManager';
+import { IRoomManager, MessagePage } from '../services/RoomManager';
 import { ISyncManager } from '../services/SyncManager';
 import { media } from '@kit.MediaKit';
 import { AppLogger } from '../utils/AppLogger';
 import { ToastUtils } from '../utils/ToastUtils';
 import { getReplySenderName } from '../utils/MessageFormatter';
+import { mergeMessages, refreshTimeline, visibleMessages } from '../utils/Timeline';
 
 const logger = AppLogger.getLogger('RoomDetailViewModel');
 
@@ -26,6 +27,8 @@ export interface RoomDetailDeps {
 export interface RoomDetailState {
   messages: Message[];
   isLoading: boolean;
+  historyFailed: boolean;
+  previewVisible: boolean;
   typingUsers: string[];
   memberPresences: MemberPresence[];
   roomTopic: string;
@@ -48,6 +51,11 @@ export type CopyMessageCallback = (text: string) => void;
 
 export class RoomDetailViewModel {
   private roomId: string;
+  private historyToken: string = '';
+  private historyRequest: number = 0;
+  private preview: Message[] = [];
+  private removed: Set<string> = new Set<string>();
+  private subscriptions: Array<() => void> = [];
   private initialRoomName: string;
   private userId: string;
   private homeserver: string;
@@ -66,11 +74,13 @@ export class RoomDetailViewModel {
   private state: RoomDetailState = {
     messages: [],
     isLoading: true,
+    historyFailed: false,
+    previewVisible: false,
     typingUsers: [],
     memberPresences: [],
     roomTopic: '',
     roomName: '',
-    hasMoreMessages: true,
+    hasMoreMessages: false,
     isLoadingMore: false,
     isRecording: false,
     replyQuote: null,
@@ -124,24 +134,31 @@ export class RoomDetailViewModel {
       self.checkTypingUsers();
     }, 30000) as number;
 
-    this.syncManager.setRoomLeftCallback((leftRoomId: string) => {
-      if (leftRoomId === self.roomId) {
-      if (self.leaveRoomCallback) {
+    this.subscriptions.push(this.syncManager.setRoomLeftCallback((leftRoomId: string) => {
+      if (leftRoomId === self.roomId && self.leaveRoomCallback) {
         self.leaveRoomCallback();
       }
-      }
-    });
+    }));
 
-    this.syncManager.setNewMessagesCallback((msgRoomId: string) => {
+    this.subscriptions.push(this.syncManager.setNewMessagesCallback((msgRoomId: string, messages: Message[]) => {
       if (msgRoomId === self.roomId) {
-        self.loadMessages();
+        const incoming: Message[] = visibleMessages(messages, self.removed);
+        const current: Message[] = self.removed.size > 0 ?
+          visibleMessages(self.state.messages, self.removed) : self.state.messages;
+        self.state.messages = mergeMessages(current, incoming, false);
+        self.notifyStateChanged();
         self.checkTypingUsers();
       }
-    });
+    }));
   }
 
   destroy(): void {
-    this.syncManager.clearAllCallbacks();
+    this.historyRequest++;
+    for (const unsubscribe of this.subscriptions) {
+      unsubscribe();
+    }
+    this.subscriptions = [];
+    this.onStateChanged = null;
     if (this.presenceInterval) {
       clearInterval(this.presenceInterval);
     }
@@ -160,18 +177,63 @@ export class RoomDetailViewModel {
     return this.state;
   }
 
-  async loadMessages(): Promise<void> {
+  private async showPreview(request: number): Promise<void> {
     try {
-      const roomMessages: Message[] = await this.roomManager.getRoomMessages(this.roomId, 50);
-      this.state.messages = roomMessages.reverse();
-      this.state.hasMoreMessages = this.state.messages.length >= 50;
+      const messages: Message[] = await this.roomManager.readTimeline(this.roomId);
+      if (request !== this.historyRequest || messages.length === 0) {
+        return;
+      }
+      this.preview = visibleMessages(messages, this.removed);
+      if (this.preview.length === 0) {
+        return;
+      }
+      this.state.messages = mergeMessages(this.state.messages, this.preview, true);
+      this.state.previewVisible = true;
+      this.state.isLoading = false;
+      this.notifyStateChanged();
     } catch (error) {
+      logger.warn('Local preview unavailable');
+    }
+  }
+
+  async loadMessages(): Promise<void> {
+    const request: number = ++this.historyRequest;
+    this.state.historyFailed = false;
+    this.state.isLoading = this.state.messages.length === 0;
+    this.notifyStateChanged();
+    if (this.state.isLoading) {
+      this.showPreview(request);
+    }
+    try {
+      const page: MessagePage = await this.roomManager.getMessagePage(this.roomId, 50);
+      if (request !== this.historyRequest) {
+        return;
+      }
+      this.historyRequest++;
+      const fresh: Message[] = visibleMessages(page.messages, this.removed).reverse();
+      this.state.messages = refreshTimeline(visibleMessages(this.state.messages, this.removed), this.preview, fresh);
+      this.preview = [];
+      this.state.previewVisible = false;
+      this.historyToken = page.end || '';
+      this.state.hasMoreMessages = !!this.historyToken;
+    } catch (error) {
+      if (request !== this.historyRequest) {
+        return;
+      }
+      this.state.historyFailed = true;
       const errMsg: string = error instanceof Error ? error.message : String(error);
       logger.error('Failed to load messages: ' + errMsg);
-      this.state.messages = [];
+      this.state.hasMoreMessages = false;
     }
     this.state.isLoading = false;
     this.notifyStateChanged();
+  }
+
+  private prependPage(page: MessagePage): void {
+    const older: Message[] = visibleMessages(page.messages, this.removed).reverse();
+    this.state.messages = mergeMessages(visibleMessages(this.state.messages, this.removed), older, true);
+    this.state.hasMoreMessages = !!page.end && page.end !== this.historyToken;
+    this.historyToken = page.end || '';
   }
 
   async loadMoreMessages(): Promise<void> {
@@ -181,18 +243,11 @@ export class RoomDetailViewModel {
     this.state.isLoadingMore = true;
     this.notifyStateChanged();
     try {
-      if (this.state.messages.length === 0) {
+      if (!this.historyToken) {
         return;
       }
-      const oldestMessage: Message = this.state.messages[0];
-      const olderMessages: Message[] = await this.roomManager.getRoomMessages(this.roomId, 50, oldestMessage.eventId);
-      if (olderMessages.length > 0) {
-        const reversed: Message[] = olderMessages.reverse();
-        this.state.messages = [...reversed, ...this.state.messages];
-        this.state.hasMoreMessages = olderMessages.length >= 50;
-      } else {
-        this.state.hasMoreMessages = false;
-      }
+      const page: MessagePage = await this.roomManager.getMessagePage(this.roomId, 50, this.historyToken);
+      this.prependPage(page);
     } catch (error) {
       const errMsg: string = error instanceof Error ? error.message : String(error);
       logger.error('Failed to load more messages: ' + errMsg);
@@ -227,7 +282,7 @@ export class RoomDetailViewModel {
   }
 
   async sendMessage(): Promise<void> {
-    if (!this.state.inputText.trim() && !this.state.replyQuote) {
+    if (!this.state.inputText.trim()) {
       return;
     }
 
@@ -243,7 +298,7 @@ export class RoomDetailViewModel {
 
     if (this.state.replyQuote) {
       const inReplyTo: Record<string, string> = { 'event_id': this.state.replyQuote.eventId };
-      const relatesTo: Record<string, object> = { 'm.in_reply_to': inReplyTo as object };
+      const relatesTo: Record<string, string | object> = { 'm.in_reply_to': inReplyTo };
       msgContent['m.relates_to'] = relatesTo as object;
       const reference: Record<string, string> = { 'event_id': this.state.replyQuote.eventId, 'sender': this.state.replyQuote.sender };
       msgContent['m.reference'] = reference as object;
@@ -251,23 +306,31 @@ export class RoomDetailViewModel {
 
     const tempMessage: Message = Message.createPendingMessage(this.roomId, msgContent);
     tempMessage.timestamp = Date.now();
+    tempMessage.sender = this.userId;
     tempMessage.replyEventId = this.state.replyQuote?.eventId;
-    this.state.messages.push(tempMessage);
+    this.state.messages = this.state.messages.concat(tempMessage);
 
     const replyQuoteData: ReplyQuoteData | null = this.state.replyQuote;
     this.state.replyQuote = null;
     this.notifyStateChanged();
 
     try {
-      await this.messageSender.sendText(this.roomId, messageText, replyQuoteData);
+      const eventId: string = await this.messageSender.sendText(this.roomId, messageText, replyQuoteData);
       const index: number = this.state.messages.findIndex((m: Message) => m.eventId === tempMessage.eventId);
       if (index >= 0) {
-        this.state.messages[index].status = MessageStatus.SENT;
+        if (this.state.messages.some((item: Message) => item.eventId === eventId)) {
+          this.state.messages = this.state.messages.filter((item: Message) => item !== tempMessage);
+        } else {
+          tempMessage.eventId = eventId;
+          tempMessage.status = MessageStatus.SENT;
+          this.state.messages = this.state.messages.slice();
+        }
       }
     } catch (error) {
       const index: number = this.state.messages.findIndex((m: Message) => m.eventId === tempMessage.eventId);
       if (index >= 0) {
         this.state.messages[index].status = MessageStatus.FAILED;
+        this.state.messages = this.state.messages.slice();
       }
     }
     this.notifyStateChanged();
@@ -325,7 +388,7 @@ export class RoomDetailViewModel {
     if (!message.eventId || message.eventId.startsWith('temp_')) {
       const index: number = this.state.messages.findIndex((m: Message) => m.eventId === message.eventId);
       if (index >= 0) {
-        this.state.messages.splice(index, 1);
+        this.state.messages = this.state.messages.filter((item: Message) => item.eventId !== message.eventId);
       }
       this.state.selectedMessage = null;
       this.notifyStateChanged();
@@ -334,9 +397,10 @@ export class RoomDetailViewModel {
 
     try {
       await this.messageManager.deleteMessage(this.roomId, message.eventId);
+      this.removed.add(message.eventId);
       const index: number = this.state.messages.findIndex((m: Message) => m.eventId === message.eventId);
       if (index >= 0) {
-        this.state.messages.splice(index, 1);
+        this.state.messages = this.state.messages.filter((item: Message) => item.eventId !== message.eventId);
       }
       ToastUtils.show('消息已删除');
     } catch (error) {
@@ -355,7 +419,8 @@ export class RoomDetailViewModel {
     this.notifyStateChanged();
   }
 
-  async saveEdit(): Promise<void> {
+  async saveEdit(text: string): Promise<void> {
+    this.state.editText = text;
     if (!this.state.editingMessage || !this.state.editText.trim()) {
       this.cancelEdit();
       return;
@@ -440,10 +505,10 @@ export class RoomDetailViewModel {
     return await this.mediaHandler.startRecording(context);
   }
 
-  async stopRecording(avRecorder: media.AVRecorder, audioPath: string, audioFd: number): Promise<void> {
+  async stopRecording(avRecorder: media.AVRecorder, audioPath: string, audioFd: number, send: boolean): Promise<void> {
     try {
       const recordingResult = await this.mediaHandler.stopRecording(avRecorder, audioPath, audioFd);
-      if (recordingResult) {
+      if (send && recordingResult) {
         await this.mediaHandler.uploadAndSend(this.roomId, recordingResult.buffer, recordingResult.fileName, recordingResult.buffer.byteLength, MediaSendType.AUDIO);
       }
     } catch (err) {

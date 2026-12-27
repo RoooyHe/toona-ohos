@@ -1,4 +1,4 @@
-import { getThemeColors } from '../../utils/ThemeManager';
+import { MatrixImage } from './MatrixImage';
 import { ToastUtils } from '../../utils/ToastUtils';
 import { IMediaManager } from '../../services/MediaManager';
 
@@ -19,8 +19,9 @@ export struct ImageViewer {
   @State imageScale: number = 1;
   @State offsetX: number = 0;
   @State offsetY: number = 0;
-  @State isLoading: boolean = true;
-  @State loadError: boolean = false;
+  private initialScale: number = 1;
+  private initialX: number = 0;
+  private initialY: number = 0;
 
   aboutToAppear() {
     this.resetTransform();
@@ -30,8 +31,6 @@ export struct ImageViewer {
     this.imageScale = 1;
     this.offsetX = 0;
     this.offsetY = 0;
-    this.isLoading = true;
-    this.loadError = false;
   }
 
   build() {
@@ -45,79 +44,51 @@ export struct ImageViewer {
             this.onClose();
           });
 
-        Column() {
-          if (this.isLoading) {
-            LoadingProgress()
-              .width(40)
-              .height(40)
-              .color(Color.White);
-          } else if (this.loadError) {
-            Column() {
-              Text('Failed to load image')
-                .fontSize(16)
-                .fontColor(Color.White);
-              Text('Tap to close')
-                .fontSize(12)
-                .fontColor('#999999')
-                .margin({ top: 8 });
-            }
-            .onClick(() => {
-              this.onClose();
-            });
-          } else {
-            Image(this.mediaManager!.getHttpUrl(this.imageUrl))
-              .width('100%')
-              .height('100%')
-              .objectFit(ImageFit.Contain)
-              .scale({ x: this.imageScale, y: this.imageScale })
-              .translate({ x: this.offsetX, y: this.offsetY })
-              .gesture(
-                PinchGesture()
-                  .onActionStart(() => {
-                  })
-                  .onActionUpdate((event: GestureEvent) => {
-                    this.imageScale = Math.max(0.5, Math.min(5, this.imageScale * event.scale));
-                  })
-                  .onActionEnd(() => {
-                    if (this.imageScale < 1) {
-                      this.imageScale = 1;
-                      this.offsetX = 0;
-                      this.offsetY = 0;
-                    }
-                  })
-              )
-              .gesture(
-                PanGesture()
-                  .onActionStart(() => {
-                  })
-                  .onActionUpdate((event: GestureEvent) => {
-                    if (this.imageScale > 1) {
-                      this.offsetX += event.offsetX;
-                      this.offsetY += event.offsetY;
-                    }
-                  })
-                  .onActionEnd(() => {
-                  })
-              )
-              .onClick(() => {
-              })
-              .onComplete(() => {
-                this.isLoading = false;
-              })
-              .onError(() => {
-                this.isLoading = false;
-                this.loadError = true;
-              });
-          }
+        Stack() {
+          MatrixImage({
+            uri: this.imageUrl,
+            mediaManager: this.mediaManager
+          })
         }
         .width('100%')
         .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center);
+        .scale({ x: this.imageScale, y: this.imageScale })
+        .translate({ x: this.offsetX, y: this.offsetY })
+        .gesture(
+          PinchGesture()
+            .onActionStart(() => {
+              this.initialScale = this.imageScale;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              this.imageScale = Math.max(0.5, Math.min(5, this.initialScale * event.scale));
+            })
+            .onActionEnd(() => {
+              if (this.imageScale < 1) {
+                this.imageScale = 1;
+                this.offsetX = 0;
+                this.offsetY = 0;
+              }
+            })
+        )
+        .gesture(
+          PanGesture()
+            .onActionStart(() => {
+              this.initialX = this.offsetX;
+              this.initialY = this.offsetY;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              if (this.imageScale > 1) {
+                this.offsetX = this.initialX + event.offsetX;
+                this.offsetY = this.initialY + event.offsetY;
+              }
+            })
+            .onActionEnd(() => {
+            })
+        )
 
         Row() {
           Column() {
-            Text(this.sender || 'Unknown')
+            Text(this.sender || '未知用户')
               .fontSize(14)
               .fontColor(Color.White)
               .fontWeight(FontWeight.Medium);
@@ -157,7 +128,7 @@ export struct ImageViewer {
 
           Blank();
 
-          Button('Zoom In')
+          Button('放大')
             .fontSize(14)
             .backgroundColor('rgba(255, 255, 255, 0.2)')
             .fontColor(Color.White)
@@ -167,7 +138,7 @@ export struct ImageViewer {
               this.imageScale = Math.min(5, this.imageScale + 0.5);
             });
 
-          Button('Zoom Out')
+          Button('缩小')
             .fontSize(14)
             .backgroundColor('rgba(255, 255, 255, 0.2)')
             .fontColor(Color.White)
@@ -175,10 +146,13 @@ export struct ImageViewer {
             .padding({ left: 16, right: 16, top: 8, bottom: 8 })
             .margin({ left: 8 })
             .onClick(() => {
-              this.imageScale = Math.max(0.5, this.imageScale - 0.5);
+              this.imageScale = Math.max(1, this.imageScale - 0.5);
+              if (this.imageScale === 1) {
+                this.resetTransform();
+              }
             });
 
-          Button('Reset')
+          Button('复位')
             .fontSize(14)
             .backgroundColor('rgba(255, 255, 255, 0.2)')
             .fontColor(Color.White)

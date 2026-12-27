@@ -1,9 +1,9 @@
-import { Room, Message } from '../models/DataModels';
+import { ListDataSource } from '../utils/ListDataSource';
+import { Room } from '../models/DataModels';
 import { getThemeColors } from '../utils/ThemeManager';
 import { AppLogger } from '../utils/AppLogger';
 import { ISyncManager } from '../services/SyncManager';
 import { IRoomManager } from '../services/RoomManager';
-import { IRoomTagManager } from '../services/RoomTagManager';
 
 enum FilterType {
   ALL = 'all',
@@ -22,98 +22,101 @@ export function RoomListPageBuilder(name: string, param: Object) {
 
 @Component
 struct RoomListPage {
-  @State filterType: FilterType = FilterType.ALL;
-  @State rooms: Room[] = [];
+  @Prop @Watch('refreshVisibleRooms') filterType: FilterType = FilterType.ALL;
+  private rooms: Room[] = [];
   @State isLoading: boolean = true;
-  @State isRefreshing: boolean = false;
-  @State searchQuery: string = '';
-  @State favoriteRoomIds: string[] = [];
+  @State @Watch('refreshVisibleRooms') searchQuery: string = '';
+  private favoriteRoomIds: Set<string> = new Set<string>();
   private logger = AppLogger.getLogger(RoomListPage);
   onNavigateToRoom: (room: Room) => void = () => {};
   syncManager: ISyncManager | null = null;
   roomManager: IRoomManager | null = null;
-  roomTagManager: IRoomTagManager | null = null;
+  private roomSource: ListDataSource<Room> = new ListDataSource<Room>();
+  private pendingRooms: Map<string, Room | null> = new Map<string, Room | null>();
+  private subscriptions: Array<() => void> = [];
+  @State visibleCount: number = 0;
 
-  aboutToAppear() {
+  aboutToAppear(): void {
+    const sync: ISyncManager | null = this.syncManager;
+    if (sync) {
+      const queueRoom = (room: Room): void => {
+        this.pendingRooms.set(room.id, room);
+      };
+      this.subscriptions.push(sync.setRoomUpdatedCallback(queueRoom));
+      this.subscriptions.push(sync.setRoomInvitedCallback(queueRoom));
+      this.subscriptions.push(sync.setRoomLeftCallback((id: string) => {
+        this.pendingRooms.set(id, null);
+      }));
+      this.subscriptions.push(sync.setSyncSuccessCallback(() => {
+        if (!this.isLoading && this.pendingRooms.size > 0) {
+          this.applyRoomChanges();
+        }
+      }));
+    }
     this.loadRooms();
-    this.loadFavoriteRooms();
-    const self = this;
-
-    this.syncManager?.setSyncSuccessCallback(() => {
-      self.loadRooms();
-      self.loadFavoriteRooms();
-    });
-
-    this.syncManager?.setSyncErrorCallback((error: Error) => {
-      self.logger.error('Sync error in room list:', error);
-    });
-
-    this.syncManager?.setRoomUpdatedCallback((room: Room) => {
-      self.updateRoomInList(room);
-    });
-
-    this.syncManager?.setRoomInvitedCallback(() => {
-      self.loadRooms();
-    });
-
-    this.syncManager?.setRoomLeftCallback((roomId: string) => {
-      self.removeRoomFromList(roomId);
-    });
-
-    this.syncManager?.setNewMessagesCallback((roomId: string, messages: Message[]) => {
-      self.logger.info(`New messages in room: ${roomId} ${messages.length}`);
-    });
   }
 
-  aboutToDisappear() {
-    this.syncManager?.clearAllCallbacks();
-  }
-
-  async loadFavoriteRooms() {
-    if (!this.roomTagManager || !this.roomManager) {
-      return;
+  aboutToDisappear(): void {
+    for (const unsubscribe of this.subscriptions) {
+      unsubscribe();
     }
+    this.subscriptions = [];
+  }
+
+  private async loadRooms(): Promise<void> {
     try {
-      this.favoriteRoomIds = [];
-      const rooms = await this.roomManager.getRooms();
-      for (let i = 0; i < rooms.length; i++) {
-        const room = rooms[i];
-        if (room.isSpace) {
-          continue;
-        }
-        const isFav = await this.roomTagManager.isFavorite(room.id);
-        if (isFav) {
-          this.favoriteRoomIds.push(room.id);
-        }
-      }
-    } catch (error) {
-      this.logger.error('Failed to load favorite rooms:', error);
-    }
-  }
-
-  async loadRooms() {
-    if (!this.roomManager) {
-      return;
-    }
-    try {
-      this.rooms = await this.roomManager.getRooms();
-      this.rooms.sort((a, b) => {
-        const timeA = a.lastEventTime || 0;
-        const timeB = b.lastEventTime || 0;
-        return timeB - timeA;
-      });
+      this.rooms = this.roomManager ? await this.roomManager.getRooms() : [];
     } catch (error) {
       this.logger.error('Failed to load rooms:', error);
     } finally {
+      this.applyRoomChanges();
       this.isLoading = false;
-      this.isRefreshing = false;
     }
+  }
+
+  private applyRoomChanges(): void {
+    const byId: Map<string, Room> = new Map<string, Room>();
+    for (const room of this.rooms) {
+      byId.set(room.id, room);
+    }
+    this.pendingRooms.forEach((room: Room | null, id: string) => {
+      if (room) {
+        if (!room.lastEvent) {
+          room.lastEvent = byId.get(id)?.lastEvent;
+        }
+        byId.set(id, room);
+      } else {
+        byId.delete(id);
+      }
+    });
+    this.pendingRooms.clear();
+    this.rooms = Array.from(byId.values());
+    this.rooms.sort((a: Room, b: Room) => (b.lastEventTime || 0) - (a.lastEventTime || 0));
+    this.favoriteRoomIds.clear();
+    for (const room of this.rooms) {
+      if (room.tags && room.tags['m.favourite']) {
+        this.favoriteRoomIds.add(room.id);
+      }
+    }
+    this.refreshVisibleRooms();
+  }
+
+  private refreshVisibleRooms(): void {
+    const visible: Room[] = this.getFilteredRooms();
+    this.roomSource.replace(visible);
+    this.visibleCount = visible.length;
+  }
+
+  private roomKey(room: Room): string {
+    return JSON.stringify([room.id, room.getDisplayName(), room.avatarUrl || '', String(room.unreadCount),
+      String(room.lastEventTime), room.lastEvent?.event_id || '', String(this.favoriteRoomIds.has(room.id)),
+      String(room.isSpace)]);
   }
 
   @Builder
   buildRoomListContent() {
     List() {
-      ForEach(this.getFilteredRooms(), (room: Room) => {
+      LazyForEach(this.roomSource, (room: Room) => {
         ListItem() {
           Column() {
             Row() {
@@ -136,7 +139,7 @@ struct RoomListPage {
                       .textAlign(TextAlign.Center);
                   }
 
-                  if (this.favoriteRoomIds.includes(room.id)) {
+                  if (this.favoriteRoomIds.has(room.id)) {
                     Text('★')
                       .fontSize(14)
                       .fontColor(getThemeColors().warning)
@@ -217,7 +220,7 @@ struct RoomListPage {
           }
           .width('100%');
         };
-      });
+      }, (room: Room) => this.roomKey(room));
     }
     .width('100%')
     .backgroundColor(getThemeColors().bg)
@@ -225,27 +228,6 @@ struct RoomListPage {
     })
     .onReachEnd(() => {
     });
-  }
-
-  updateRoomInList(room: Room) {
-    const index = this.rooms.findIndex(r => r.id === room.id);
-    if (index >= 0) {
-      this.rooms[index] = room;
-    } else {
-      this.rooms.unshift(room);
-    }
-    this.rooms.sort((a, b) => {
-      const timeA = a.lastEventTime || 0;
-      const timeB = b.lastEventTime || 0;
-      return timeB - timeA;
-    });
-  }
-
-  removeRoomFromList(roomId: string) {
-    const index = this.rooms.findIndex(r => r.id === roomId);
-    if (index >= 0) {
-      this.rooms.splice(index, 1);
-    }
   }
 
   getFilteredRooms(): Room[] {
@@ -259,7 +241,7 @@ struct RoomListPage {
     } else if (this.filterType === FilterType.ROOM) {
       filtered = filtered.filter(room => room.isDirect !== true && room.isSpace !== true);
     } else if (this.filterType === FilterType.FAVORITE) {
-      filtered = filtered.filter(room => favoriteIds.includes(room.id) && room.isSpace !== true);
+      filtered = filtered.filter(room => favoriteIds.has(room.id) && room.isSpace !== true);
     } else if (this.filterType === FilterType.SPACE) {
       filtered = filtered.filter(room => room.isSpace === true);
     } else {
@@ -333,7 +315,7 @@ struct RoomListPage {
           .width('100%')
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center);
-        } else if (this.getFilteredRooms().length === 0) {
+        } else if (this.visibleCount === 0) {
           Column() {
             Text(this.searchQuery ? '没有找到房间' : '暂无房间')
               .fontSize(16)

@@ -19,7 +19,8 @@
       {
         "name": "default",
         "signingConfig": "release",
-        "targetSdkVersion": "6.0.2(22)",
+        "compileSdkVersion": "26.0.0",
+        "targetSdkVersion": "26.0.0",
         "compatibleSdkVersion": "6.0.2(22)",
         "runtimeOS": "HarmonyOS",
         "buildOption": {

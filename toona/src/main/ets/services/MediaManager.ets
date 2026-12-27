@@ -1,3 +1,6 @@
+import { image } from '@kit.ImageKit';
+import { Session } from '../models/DataModels';
+import { ImageByteCache } from '../utils/ImageByteCache';
 import { AppLogger } from '../utils/AppLogger';
 import { MediaUploadResponse, MediaConfig as MediaConfigResponse, UrlPreviewResponse } from '../models/MatrixTypes';
 import { MxcUtils } from '../utils/MxcUtils';
@@ -9,6 +12,7 @@ interface ParsedMxcUri {
 }
 
 export interface IMediaManager {
+  loadImage(uri: string, thumbnail: boolean): Promise<image.PixelMap>;
   uploadImage(data: ArrayBuffer, fileName: string): Promise<string>;
   uploadAudio(data: ArrayBuffer, fileName: string): Promise<string>;
   uploadVideo(data: ArrayBuffer, fileName: string): Promise<string>;
@@ -19,10 +23,55 @@ export interface IMediaManager {
 
 export class MediaManager implements IMediaManager {
   private baseClient: BaseHttpClient;
-  private logger = AppLogger.getLogger(MediaManager);
+  private logger = AppLogger.getLogger('MediaManager');
 
-  constructor(baseClient: BaseHttpClient) {
+  private currentSession: () => Session | null;
+  private images: WeakMap<Session, ImageByteCache> = new WeakMap<Session, ImageByteCache>();
+
+  constructor(baseClient: BaseHttpClient, currentSession: () => Session | null) {
     this.baseClient = baseClient;
+    this.currentSession = currentSession;
+  }
+
+  async loadImage(uri: string, thumbnail: boolean): Promise<image.PixelMap> {
+    const session: Session | null = this.currentSession();
+    if (!session || !MxcUtils.isMxcUri(uri)) {
+      throw new Error('Image or account unavailable');
+    }
+    let cache: ImageByteCache | undefined = this.images.get(session);
+    if (!cache) {
+      cache = new ImageByteCache();
+      this.images.set(session, cache);
+    }
+    const key: string = (thumbnail ? 'thumb:' : 'full:') + uri;
+    const bytes: ArrayBuffer = await cache.load(key, () => thumbnail ?
+      this.getThumbnail(uri, 400, 400, 'scale', false) : this.downloadMedia(uri));
+    if (this.currentSession() !== session) {
+      throw new Error('Session changed while loading image');
+    }
+    let source: image.ImageSource | undefined = undefined;
+    try {
+      source = image.createImageSource(bytes);
+      const info: image.ImageInfo = await source.getImageInfo();
+      const edge: number = thumbnail ? 400 : 2560;
+      const scale: number = Math.min(1, edge / Math.max(info.size.width, info.size.height));
+      const size: image.Size = {
+        width: Math.max(1, Math.round(info.size.width * scale)),
+        height: Math.max(1, Math.round(info.size.height * scale))
+      };
+      const options: image.DecodingOptions = { desiredSize: size };
+      const bitmap: image.PixelMap = await source.createPixelMap(options);
+      if (this.currentSession() !== session) {
+        await bitmap.release();
+        throw new Error('Session changed while decoding image');
+      }
+      return bitmap;
+    } catch (error) {
+      cache.remove(key);
+      throw new Error('Image decoding failed');
+    } finally {
+      await source?.release();
+    }
   }
 
   async uploadMedia(

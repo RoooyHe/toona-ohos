@@ -43,11 +43,12 @@ export interface IAuthManager {
 }
 
 export class AuthManager implements IAuthManager {
-  private static logger = AppLogger.getLogger(AuthManager);
+  private static logger = AppLogger.getLogger('AuthManager');
   private config: ConnectionConfig;
   private httpClient: BaseHttpClient;
   private session: Session | null = null;
   private isInitialized: boolean = false;
+  beforeLogout: () => Promise<void> = () => Promise.resolve();
 
   constructor(config: ConnectionConfig, httpClient: BaseHttpClient) {
     this.config = config;
@@ -191,6 +192,9 @@ export class AuthManager implements IAuthManager {
     }
 
     try {
+      await this.beforeLogout().catch(() => {
+        AuthManager.logger.warn('Push cleanup incomplete');
+      });
       await this.httpClient.post<object>('/logout');
     } catch (error) {
       AuthManager.logger.error('Logout request failed:', error);
@@ -267,15 +271,20 @@ export class AuthManager implements IAuthManager {
     }
   }
 
-  private async saveSession(): Promise<void> {
+  private async saveSession(nextBatch?: string): Promise<void> {
     if (!this.session) {
       AuthManager.logger.warn('AuthManager: No session to save');
       return;
     }
-    const sessionJson = JSON.stringify(this.session.toJSON());
+    const snapshot: Record<string, string> = this.session.toJSON();
+    if (nextBatch !== undefined) {
+      snapshot['nextBatch'] = nextBatch;
+    }
+    const sessionJson: string = JSON.stringify(snapshot);
     AuthManager.logger.info('AuthManager: Saving session...');
     try {
-      await SPHelper.default.saveAndFlush('matrix_session', sessionJson);
+      SPHelper.default.saveSync('matrix_session', sessionJson);
+      await SPHelper.default.flush();
       AuthManager.logger.info('AuthManager: Session saved successfully');
     } catch (error) {
       AuthManager.logger.error('AuthManager: Failed to save session:', error);
@@ -290,6 +299,7 @@ export class AuthManager implements IAuthManager {
     this.config.clear();
     try {
       await SPHelper.default.delete('matrix_session');
+      await SPHelper.default.flush();
     } catch (error) {
       AuthManager.logger.error('AuthManager: Failed to clear session from storage:', error);
     }
@@ -313,10 +323,12 @@ export class AuthManager implements IAuthManager {
   }
 
   async updateNextBatch(nextBatch: string): Promise<void> {
-    if (this.session) {
-      this.session.nextBatch = nextBatch;
-      await this.saveSession();
+    const session: Session | null = this.session;
+    if (!session) {
+      throw new Error('No session to update');
     }
+    await this.saveSession(nextBatch);
+    session.nextBatch = nextBatch;
   }
 
   reset(): void {

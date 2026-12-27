@@ -9,9 +9,19 @@ export class MessageDao {
     return Promise.resolve(0);
   }
 
+  @Insert({ onConflict: OnConflictStrategy.REPLACE })
+  async insertAll(messages: Array<MessageEntity>): Promise<number> {
+    return Promise.resolve(0);
+  }
+
   @Query({ entity: MessageEntity, isArray: true, sql: "SELECT * FROM messages WHERE room_id = :roomId ORDER BY timestamp DESC LIMIT :limit" })
   async getByRoomId(@Params("roomId") roomId: string, @Params("limit") limit: number): Promise<MessageEntity[]> {
     return [];
+  }
+
+  @Query({ entity: MessageEntity, isArray: false, sql: "DELETE FROM messages WHERE room_id = :roomId AND event_id = :eventId" })
+  async deleteEvent(@Params("roomId") roomId: string, @Params("eventId") eventId: string): Promise<number> {
+    return Promise.resolve(0);
   }
 
   @Query({ entity: MessageEntity, isArray: false, sql: "DELETE FROM messages WHERE room_id = :roomId" })

@@ -20,7 +20,7 @@ import {
 } from '../models/MatrixTypes';
 import { AuthManager, IAuthManager } from './AuthManager';
 import { LocalDatabase } from '../database/LocalDatabase';
-import { Room, Message } from '../models/DataModels';
+import { Room, Message, Session } from '../models/DataModels';
 import { AppLogger } from '../utils/AppLogger';
 import { BaseHttpClient } from '../network/clients/BaseHttpClient';
 
@@ -64,7 +64,15 @@ interface TypingUsersResponse {
   user_ids: string[];
 }
 
+export interface MessagePage {
+  messages: Message[];
+  end?: string;
+}
+
 export interface IRoomManager {
+  prefetchTimeline(roomId: string): void;
+  readTimeline(roomId: string): Promise<Message[]>;
+  getMessagePage(roomId: string, limit: number, from?: string, direction?: 'b' | 'f'): Promise<MessagePage>;
   getRooms(): Promise<Room[]>;
   getRoom(roomId: string): Promise<Room | null>;
   createRoom(options?: CreateRoomOptions): Promise<string>;
@@ -104,6 +112,41 @@ export class RoomManager implements IRoomManager {
   private baseClient: BaseHttpClient;
   private authManager: IAuthManager;
   private localDatabase: LocalDatabase;
+  private previewRoom: string = '';
+  private previewSession: Session | null = null;
+  private preview: Promise<Message[]> | null = null;
+  private previewExpiry: number = 0;
+
+  prefetchTimeline(roomId: string): void {
+    const session: Session | null = this.authManager.getSession();
+    if (!session) {
+      return;
+    }
+    clearTimeout(this.previewExpiry);
+    this.previewRoom = roomId;
+    this.previewSession = session;
+    this.preview = this.localDatabase.getMessages(roomId, 50).catch((): Message[] => []);
+    this.previewExpiry = setTimeout(() => this.clearPreview(), 3000);
+  }
+
+  private clearPreview(): void {
+    clearTimeout(this.previewExpiry);
+    this.preview = null;
+    this.previewSession = null;
+    this.previewRoom = '';
+  }
+
+  async readTimeline(roomId: string): Promise<Message[]> {
+    const session: Session | null = this.authManager.getSession();
+    if (!session) {
+      return [];
+    }
+    const pending: Promise<Message[]> | null = this.previewRoom === roomId && session === this.previewSession ?
+      this.preview : null;
+    this.clearPreview();
+    const items: Message[] = await (pending || this.localDatabase.getMessages(roomId, 50));
+    return session === this.authManager.getSession() ? items : [];
+  }
 
   constructor(
     authManager: IAuthManager,
@@ -224,8 +267,17 @@ export class RoomManager implements IRoomManager {
     from?: string,
     direction: 'b' | 'f' = 'b'
   ): Promise<Message[]> {
+    const page: MessagePage = await this.getMessagePage(roomId, limit, from, direction);
+    return page.messages;
+  }
+
+  async getMessagePage(roomId: string, limit: number, from?: string, direction: 'b' | 'f' = 'b'): Promise<MessagePage> {
     const encodedRoomId = encodeURIComponent(roomId);
-    const currentUserId = this.authManager.getSession()?.userId || '';
+    const session: Session | null = this.authManager.getSession();
+    if (!session) {
+      throw new Error('No session');
+    }
+    const currentUserId: string = session.userId;
 
     const queryParams: Record<string, string> = {
       "limit": limit.toString(),
@@ -242,13 +294,23 @@ export class RoomManager implements IRoomManager {
         queryParams
       );
 
+      if (session !== this.authManager.getSession()) {
+        throw new Error('Session changed while fetching history');
+      }
       const messages: Message[] = [];
       for (const event of response.chunk) {
-        const message = Message.fromEvent(event, currentUserId);
+        const message: Message = Message.fromEvent(event, currentUserId);
+        message.roomId = roomId;
         messages.push(message);
       }
-
-      return messages;
+      const page: MessagePage = { messages: messages, end: response.end };
+      if (!from && direction === 'b') {
+        const latest: Message[] = messages.filter((item: Message) => !!item.eventId);
+        this.localDatabase.saveMessages(latest).catch(() => {
+          logger.warn('Could not cache recent messages');
+        });
+      }
+      return page;
     } catch (error) {
       logger.error('Failed to get room messages:', error);
       const errMsg: string = error instanceof Error ? error.message : String(error);

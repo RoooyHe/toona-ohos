@@ -52,7 +52,7 @@ struct AppNavigation {
     const baseClient = new BaseHttpClient(config);
 
     const authManager = new AuthManager(config, baseClient);
-    const localDatabase = new LocalDatabase();
+    const localDatabase = new LocalDatabase(() => authManager.getSession());
     const cryptoDao = CryptoDao.getInstance();
     const deviceKeysStorage = DeviceKeysStorage.getInstance();
     const verificationService = new VerificationService(authManager, deviceKeysStorage);
@@ -63,8 +63,9 @@ struct AppNavigation {
     const messageManager = new MessageManager(localDatabase, baseClient);
     const messageSender = new MessageSender(baseClient);
     const deviceManager = new DeviceManager(authManager, baseClient);
-    const mediaManager = new MediaManager(baseClient);
-    const pushManager = new PushManager(baseClient);
+    const mediaManager = new MediaManager(baseClient, () => authManager.getSession());
+    const pushManager = new PushManager(baseClient, () => authManager.getSession());
+    authManager.beforeLogout = () => pushManager.device.logout();
     const roomTagManager = new RoomTagManager(authManager, localDatabase, baseClient);
     const userManager = new UserManager(authManager, baseClient);
     const deviceSecurityManager = new DeviceSecurityManager();
@@ -103,7 +104,12 @@ struct AppNavigation {
       return;
     }
     this.hasNavigated = true;
-    const session = ServiceLocator.getAuthManager().getSession();
+    this.openInitialPage();
+  }
+
+  private async openInitialPage(): Promise<void> {
+    const auth = ServiceLocator.getAuthManager();
+    const session = auth.getSession() || await auth.restoreSession();
     if (session !== null) {
       this.pathStack.clear();
       const param: Record<string, Object> = {};

@@ -1,105 +1,95 @@
-import { ToastUtils } from '../utils/ToastUtils';
-import { AppLogger } from '../utils/AppLogger';
-import { PushRule } from '../models/types/PushTypes';
+import { common } from '@kit.AbilityKit';
+import { notificationManager } from '@kit.NotificationKit';
+import { PushRule, PushRules } from '../models/types/PushTypes';
+import { normalizeGateway, PushConfig } from '../models/types/PusherTypes';
 import { IPushManager } from '../services/PushManager';
-
-const logger = AppLogger.getLogger('NotificationSettingsViewModel');
-
-export interface NotificationSettingsState {
-  enableNotifications: boolean;
-  enableSound: boolean;
-  enableVibration: boolean;
-  showMutedRooms: boolean;
-  mutedRooms: string[];
-  isLoading: boolean;
-}
-
-export type NotificationSettingsStateCallback = (state: NotificationSettingsState) => void;
+import { ToastUtils } from '../utils/ToastUtils';
 
 export class NotificationSettingsViewModel {
-  private pushManager: IPushManager;
-  private onStateChanged: NotificationSettingsStateCallback | null = null;
+  private push: IPushManager;
+  private busy: boolean = false;
+  private gateway: string = '';
+  private status: string = '';
+  private muted: string[] = [];
+  private rulesFailed: boolean = false;
+  onChange: (gateway: string, status: string, busy: boolean, rooms: string[], failed: boolean) => void =
+    () => {};
 
-  private state: NotificationSettingsState = {
-    enableNotifications: true,
-    enableSound: true,
-    enableVibration: true,
-    showMutedRooms: false,
-    mutedRooms: [],
-    isLoading: true
-  };
-
-  constructor(pushManager: IPushManager) {
-    this.pushManager = pushManager;
+  constructor(push: IPushManager) {
+    this.push = push;
   }
 
-  setOnStateChanged(callback: NotificationSettingsStateCallback): void {
-    this.onStateChanged = callback;
+  private notify(): void {
+    this.onChange(this.gateway, this.status, this.busy, this.muted, this.rulesFailed);
   }
 
-  private notifyStateChanged(): void {
-    if (this.onStateChanged) {
-      this.onStateChanged(this.state);
+  async refresh(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    try {
+      const config: PushConfig = await this.push.device.settings();
+      this.gateway = config.gateway;
+      const allowed: boolean = await notificationManager.isNotificationEnabled();
+      this.status = !this.gateway ? '此设备尚未注册推送' :
+        (allowed ? '此设备已配置推送' : '已配置推送，系统通知权限已关闭');
+    } catch (error) {
+      this.status = '读取通知设置失败';
+    }
+    this.notify();
+  }
+
+  async loadMuted(): Promise<void> {
+    try {
+      const rules: PushRules = await this.push.getPushRules();
+      const rooms: PushRule[] = rules.global?.room || [];
+      this.muted = rooms.filter((room: PushRule) => room.enabled &&
+        (room.actions.length === 0 || room.actions.includes('dont_notify'))).map((room: PushRule) => room.rule_id);
+      this.rulesFailed = false;
+    } catch (error) {
+      this.rulesFailed = true;
+    }
+    this.notify();
+  }
+
+  async unmute(id: string): Promise<void> {
+    try {
+      await this.push.deletePushRule('global', 'room', id);
+      this.muted = this.muted.filter((room: string) => room !== id);
+      this.notify();
+    } catch (error) {
+      ToastUtils.show('取消静音失败');
     }
   }
 
-  getState(): NotificationSettingsState {
-    return this.state;
-  }
-
-  initialize(): void {
-    this.loadNotificationSettings();
-  }
-
-  async loadNotificationSettings(): Promise<void> {
-    this.state.isLoading = true;
-    this.notifyStateChanged();
+  async save(input: string, context: common.UIAbilityContext, disable: boolean): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    const gateway: string = disable ? '' : normalizeGateway(input);
+    if (!disable && !gateway) {
+      ToastUtils.show('请输入 HTTPS 网关地址，例如 https://push.example.org');
+      return;
+    }
+    this.busy = true;
+    this.status = disable ? '正在取消注册…' : '正在注册此设备…';
+    this.notify();
     try {
-      const pushRules = await this.pushManager.getPushRules();
-      if (pushRules?.global?.underride) {
-        const rule = pushRules.global.underride.find(r => r.rule_id === '.m.rule.master');
-        this.state.enableNotifications = rule?.enabled !== false;
+      if (!disable && !await notificationManager.isNotificationEnabled()) {
+        await notificationManager.requestEnableNotification(context);
       }
-      if (pushRules?.global?.room) {
-        const roomRules: PushRule[] = pushRules.global.room;
-        this.state.mutedRooms = roomRules.filter((r: PushRule): boolean => {
-          return r.enabled === false;
-        }).map((r: PushRule): string => r.rule_id);
+      if (!disable && !await notificationManager.isNotificationEnabled()) {
+        this.status = '请在系统设置中允许通知';
+        return;
       }
+      await this.push.device.update(gateway);
+      this.gateway = gateway;
+      this.status = disable ? '已关闭此设备推送' : '已向 Matrix 服务器注册此设备';
     } catch (error) {
-      logger.error('Failed to load notification settings:', error);
-      ToastUtils.show('Failed to load settings');
+      this.status = disable ? '取消注册失败，请联网后重试' : '注册失败，请检查通知权限、推送服务和服务器配置';
     } finally {
-      this.state.isLoading = false;
-      this.notifyStateChanged();
+      this.busy = false;
+      this.notify();
     }
-  }
-
-  async toggleNotifications(enable: boolean): Promise<void> {
-    try {
-      this.state.enableNotifications = enable;
-      ToastUtils.show(enable ? 'Notifications enabled' : 'Notifications disabled');
-    } catch (error) {
-      logger.error('Failed to toggle notifications:', error);
-      ToastUtils.show('Failed to update settings');
-    }
-    this.notifyStateChanged();
-  }
-
-  async toggleSound(enable: boolean): Promise<void> {
-    this.state.enableSound = enable;
-    ToastUtils.show(enable ? 'Sound enabled' : 'Sound disabled');
-    this.notifyStateChanged();
-  }
-
-  async toggleVibration(enable: boolean): Promise<void> {
-    this.state.enableVibration = enable;
-    ToastUtils.show(enable ? 'Vibration enabled' : 'Vibration disabled');
-    this.notifyStateChanged();
-  }
-
-  toggleMutedRooms(): void {
-    this.state.showMutedRooms = !this.state.showMutedRooms;
-    this.notifyStateChanged();
   }
 }
